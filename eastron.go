@@ -7,7 +7,6 @@ import (
     "os"
     "time"
     "github.com/goburrow/modbus"
-    "bytes"
     "encoding/binary"
     "syscall"
     "unsafe"
@@ -16,12 +15,13 @@ import (
 )
 
 const (
-    version = "0.28" 
+    version = "0.30" 
     
     //0.23 Cambia punto de toma de timestap despues de recibir datos
     //0.26 Nueva funcion para calculo simultaneo PotenciaMediaImportada y PotenciaMediaExportada teniendo en cuenta si potencia positiva o negativa 
     //0.27 Eliminacion de la vieja estructura de datos para tiempo Unix 32bits
     //0.28 Inclusión de parametro -m numero de muestras-segundo para potencia media (default 900) y cambio de -w por -i (intervalo de muestreo, default 2).
+    //0.30 Solución al error de "energía atrapada" manteniendo el sistema incremental de área mediante timeDiff real.
 
     date = "14-01-2025"
     author = "Junav"
@@ -51,19 +51,6 @@ type Data struct {
     Crc32                         	uint32  `json:"crc32"`    // reservado para CRC32. Casos especiales 0 -> No usado; -1 -> Error general
 }
 const sizeOfData = int(unsafe.Sizeof(Data{}))
-
-// Interpolar valores entre dos índices utilizando aritmética modular
-func interpolar(samples []float32, startIdx int32, endIdx int32, value float32) {
-    numPoints := (endIdx - startIdx + numSamples) % numSamples
-	startValue:=samples[startIdx]
-	//En samples se actualizan los valores interpolados , no los valores obtenidos 
-    for i := int32(1); i <= numPoints; i++ {
-        currentIdx := int32((startIdx + i) % numSamples)
-        t := float32(i) / float32(numPoints)
-        samples[currentIdx] = (1-t)*startValue + t*value
-    }
-}
-
 // Funcion y variables globales que devuelve la potencia media importada, la potencia media exportada y la ventana de integración
 var numSamples      int32           // Numero de muestras a un segundo por muestras
 var samplesImp[]    float32         // para almacenar los valores de potencia importada para calculo de media
@@ -71,11 +58,9 @@ var samplesExp[]    float32         //para almacenar valores de potencia exporta
 var ventana         int32 = 1       // Ventana empieza con valor 1 y se va incrementando
 var area_imp        float32 = 0.0
 var area_exp        float32 = 0.0
-var prevIndex       int32 = -1      // Inicializar a -1 para indicar que no hay un índice previo
+var lastUnixTime    int64 = -1      // Rastro del tiempo para evitar energía atrapada
 
 func potencia_media(unixTime int64, value float32) (float32, float32, int32){
-	var pot_med_imp float32
-    var pot_med_exp float32
     var valueImp    float32
     var valueExp    float32
 
@@ -89,51 +74,73 @@ func potencia_media(unixTime int64, value float32) (float32, float32, int32){
         valueExp=-value
     }
 
-	// Calcular el índice como el módulo del número de muestras del tiempo Unix
-	index:= int32(unixTime % int64(numSamples))
- 	
-	// Si no es la primera iteración, 
-	if prevIndex != -1 {
-		// Restar de las  `areas` los valores que van a ser sustituidos
-		delta := (index - prevIndex + numSamples) % numSamples
-		for i := prevIndex+1; i <= prevIndex+ delta; i++ {
-			area_imp    -= samplesImp[i%numSamples]
-            area_exp    -= samplesExp[i%numSamples]
-		}
-		//interpolar los valores entre el índice anterior y el índice actual
-		interpolar(samplesImp,  prevIndex, index, valueImp)
-        interpolar(samplesExp,  prevIndex, index, valueExp)
-
-		// Sumar los valores estrictamente interpolados a `area`
-		for i := prevIndex+1; i < prevIndex+ delta; i++ {
-			area_imp    += samplesImp[i%numSamples]
-            area_exp    += samplesExp[i%numSamples]
-		}
-		
-		// Actualizar `ventana`
-		if ventana < numSamples {
-			ventana += delta
-			if ventana>numSamples {
-				ventana = numSamples
-			}
-		} 
+	if lastUnixTime == -1 {
+		lastUnixTime = unixTime
+		idx := int32(unixTime % int64(numSamples))
+		samplesImp[idx] = valueImp
+		samplesExp[idx] = valueExp
+		area_imp = valueImp
+		area_exp = valueExp
+		ventana = 1
+		return valueImp, valueExp, 1
 	}
-	// Guardar el índice y el valor actuales para la próxima iteración
-	prevIndex = index
-	
-    // Almacena los valores de potencia en el índice correspondiente
-	samplesImp[index] = valueImp
-    samplesExp[index] = valueExp
 
-    // Añadir el valor al `area` ya que no se sumo como interpolado
-	area_imp += valueImp
-    area_exp += valueExp
+	timeDiff := unixTime - lastUnixTime
 
-	// Calcular potencias medias 
-	pot_med_imp = area_imp / float32(ventana)
-    pot_med_exp = area_exp / float32(ventana)
+	// Caso 1: Salto de tiempo mayor o igual a la ventana completa (limpieza total)
+	if timeDiff >= int64(numSamples) {
+		area_imp = 0
+		area_exp = 0
+		for i := int32(0); i < numSamples; i++ {
+			samplesImp[i] = valueImp
+			samplesExp[i] = valueExp
+			area_imp += valueImp
+			area_exp += valueExp
+		}
+		ventana = numSamples
+	} else if timeDiff > 0 {
+		// Caso 2: Salto normal. Iteramos usando el tiempo real transcurrido
+		prevIdx := int32(lastUnixTime % int64(numSamples))
+		startValImp := samplesImp[prevIdx]
+		startValExp := samplesExp[prevIdx]
 
-    return pot_med_imp, pot_med_exp, ventana
+		for i := int64(1); i <= timeDiff; i++ {
+			currIdx := int32((lastUnixTime + i) % int64(numSamples))
+			
+			// 1. Restar lo que sale del buffer circular
+			area_imp -= samplesImp[currIdx]
+			area_exp -= samplesExp[currIdx]
+
+			// 2. Interpolar valores para los segundos intermedios
+			t := float32(i) / float32(timeDiff)
+			samplesImp[currIdx] = (1-t)*startValImp + t*valueImp
+			samplesExp[currIdx] = (1-t)*startValExp + t*valueExp
+
+			// 3. Sumar el nuevo valor al acumulador
+			area_imp += samplesImp[currIdx]
+			area_exp += samplesExp[currIdx]
+
+			if ventana < numSamples {
+				ventana++
+			}
+		}
+	} else {
+		// Caso 3: Mismo segundo Unix (actualización del valor actual)
+		idx := int32(unixTime % int64(numSamples))
+		area_imp -= samplesImp[idx]
+		area_exp -= samplesExp[idx]
+		samplesImp[idx] = valueImp
+		samplesExp[idx] = valueExp
+		area_imp += valueImp
+		area_exp += valueExp
+	}
+
+	// Protección contra deriva de precisión float32 (evitar áreas negativas por redondeo)
+	if area_imp < 0 { area_imp = 0 }
+	if area_exp < 0 { area_exp = 0 }
+
+	lastUnixTime = unixTime
+	return area_imp / float32(ventana), area_exp / float32(ventana), ventana
 }
 
 // Función para calcular el CRC32 
