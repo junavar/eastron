@@ -17,7 +17,7 @@ import (
 )
 
 const (
-    version = "0.33" 
+    version = "0.35" 
     
     //0.23 Cambia punto de toma de timestap despues de recibir datos
     //0.26 Nueva funcion para calculo simultaneo PotenciaMediaImportada y PotenciaMediaExportada teniendo en cuenta si potencia positiva o negativa 
@@ -27,8 +27,11 @@ const (
     //0.31 Elimina el flag -t. El modo temporizado es implícito si se usa -i. Aclara el help de -m.
     //0.32 Gestión de cierre limpio de puerto serie y reintento robusto tras errores de recepción.
     //0.33 Implementación de flush directo de puerto serie (TCFLSH) para evitar bloqueos del bus.
+    //0.34 Cálculo interno de potencias medias en milivatios (aritmética entera) para evitar derivas.
+    //0.35 Optimización de cálculo de media mediante acumuladores (suma entrante / resta saliente).
 
     date = "14-01-2025"
+
     author = "Junav"
 )
 const (
@@ -58,72 +61,71 @@ type Data struct {
 const sizeOfData = int(unsafe.Sizeof(Data{}))
 // Funcion y variables globales que devuelve la potencia media importada, la potencia media exportada y la ventana de integración
 var numSamples      int32           // Numero de muestras a un segundo por muestras
-var samplesImp[]    float32         // para almacenar los valores de potencia importada para calculo de media
-var samplesExp[]    float32         //para almacenar valores de potencia exportada para calculo de media
+var samplesImp[]    int32           // Almacena milivatios (W * 1000)
+var samplesExp[]    int32           // Almacena milivatios (W * 1000)
 var ventana         int32 = 1       // Ventana empieza con valor 1 y se va incrementando
-var area_imp        float32 = 0.0
-var area_exp        float32 = 0.0
 var lastUnixTime    int64 = -1      // Rastro del tiempo para evitar energía atrapada
+var accumImp        int64 = 0       // Acumulador persistente para evitar sumatorio total
+var accumExp        int64 = 0       // Acumulador persistente para evitar sumatorio total
+const scale         = 1000          // Factor de escala para trabajar en enteros (mW)
 
 func potencia_media(unixTime int64, value float32) (float32, float32, int32){
-    var valueImp    float32
-    var valueExp    float32
+    var valImpMW    int32
+    var valExpMW    int32
 
-    // Si la potencia es positiva se acumula en los valores importados y si es negativa en valores exportados
-    if value>=0 {
-        valueImp=value
-        valueExp=0
+    // Convertimos la entrada a milivatios (entero)
+    valTotalMW := int32(math.Round(float64(value * scale)))
 
+    if valTotalMW >= 0 {
+        valImpMW = valTotalMW
+        valExpMW = 0
     } else{
-        valueImp=0
-        valueExp=-value
+        valImpMW = 0
+        valExpMW = -valTotalMW
     }
 
 	if lastUnixTime == -1 {
 		lastUnixTime = unixTime
 		idx := int32(unixTime % int64(numSamples))
-		samplesImp[idx] = valueImp
-		samplesExp[idx] = valueExp
-		area_imp = valueImp
-		area_exp = valueExp
+		samplesImp[idx] = valImpMW
+		samplesExp[idx] = valExpMW
+		accumImp = int64(valImpMW)
+		accumExp = int64(valExpMW)
 		ventana = 1
-		return valueImp, valueExp, 1
+		return float32(valImpMW) / scale, float32(valExpMW) / scale, 1
 	}
 
 	timeDiff := unixTime - lastUnixTime
 
 	// Caso 1: Salto de tiempo mayor o igual a la ventana completa (limpieza total)
 	if timeDiff >= int64(numSamples) {
-		area_imp = 0
-		area_exp = 0
 		for i := int32(0); i < numSamples; i++ {
-			samplesImp[i] = valueImp
-			samplesExp[i] = valueExp
-			area_imp += valueImp
-			area_exp += valueExp
+			samplesImp[i] = 0
+			samplesExp[i] = 0
 		}
-		ventana = numSamples
+		accumImp = 0
+		accumExp = 0
+		ventana = 1
 	} else if timeDiff > 0 {
 		// Caso 2: Salto normal. Iteramos usando el tiempo real transcurrido
 		prevIdx := int32(lastUnixTime % int64(numSamples))
-		startValImp := samplesImp[prevIdx]
-		startValExp := samplesExp[prevIdx]
+		startValImp := int64(samplesImp[prevIdx])
+		startValExp := int64(samplesExp[prevIdx])
 
 		for i := int64(1); i <= timeDiff; i++ {
 			currIdx := int32((lastUnixTime + i) % int64(numSamples))
 			
-			// 1. Restar lo que sale del buffer circular
-			area_imp -= samplesImp[currIdx]
-			area_exp -= samplesExp[currIdx]
+			// Restamos del acumulador el valor antiguo que va a salir del buffer
+			accumImp -= int64(samplesImp[currIdx])
+			accumExp -= int64(samplesExp[currIdx])
 
-			// 2. Interpolar valores para los segundos intermedios
-			t := float32(i) / float32(timeDiff)
-			samplesImp[currIdx] = (1-t)*startValImp + t*valueImp
-			samplesExp[currIdx] = (1-t)*startValExp + t*valueExp
+			// Interpolar valores en milivatios (aritmética de 64 bits para evitar desbordamiento intermedio)
+			samplesImp[currIdx] = int32(startValImp + (i * (int64(valImpMW) - startValImp)) / timeDiff)
+			samplesExp[currIdx] = int32(startValExp + (i * (int64(valExpMW) - startValExp)) / timeDiff)
 
-			// 3. Sumar el nuevo valor al acumulador
-			area_imp += samplesImp[currIdx]
-			area_exp += samplesExp[currIdx]
+			// Sumamos al acumulador el nuevo valor (real o interpolado)
+			accumImp += int64(samplesImp[currIdx])
+			accumExp += int64(samplesExp[currIdx])
 
 			if ventana < numSamples {
 				ventana++
@@ -132,20 +134,19 @@ func potencia_media(unixTime int64, value float32) (float32, float32, int32){
 	} else {
 		// Caso 3: Mismo segundo Unix (actualización del valor actual)
 		idx := int32(unixTime % int64(numSamples))
-		area_imp -= samplesImp[idx]
-		area_exp -= samplesExp[idx]
-		samplesImp[idx] = valueImp
-		samplesExp[idx] = valueExp
-		area_imp += valueImp
-		area_exp += valueExp
+		accumImp -= int64(samplesImp[idx])
+		accumExp -= int64(samplesExp[idx])
+
+		samplesImp[idx] = valImpMW
+		samplesExp[idx] = valExpMW
+
+		accumImp += int64(samplesImp[idx])
+		accumExp += int64(samplesExp[idx])
 	}
 
-	// Protección contra deriva de precisión float32 (evitar áreas negativas por redondeo)
-	if area_imp < 0 { area_imp = 0 }
-	if area_exp < 0 { area_exp = 0 }
-
 	lastUnixTime = unixTime
-	return area_imp / float32(ventana), area_exp / float32(ventana), ventana
+
+	return float32(accumImp) / (float32(ventana) * scale), float32(accumExp) / (float32(ventana) * scale), ventana
 }
 
 // Función para calcular el CRC32 
@@ -202,8 +203,8 @@ func main() {
     
     // Obtiene espacio para SamplesImp y SamplesExp para calculo de potencias medias
     numSamples = int32(*nmuestras)
-    samplesImp  = make([]float32, numSamples)
-    samplesExp  = make([]float32, numSamples)
+    samplesImp  = make([]int32, numSamples)
+    samplesExp  = make([]int32, numSamples)
 
 	ficheroAbierto := false 
 
@@ -221,6 +222,8 @@ func main() {
 
         // Llamada ioctl para vaciar buffers de entrada y salida
         syscall.Syscall(unix.SYS_IOCTL, f.Fd(), unix.TCFLSH, unix.TCIOFLUSH)
+        // Limpieza de buffers a nivel de kernel para asegurar sincronización Modbus
+        _ = unix.IoctlSetInt(int(f.Fd()), unix.TCFLSH, unix.TCIOFLUSH)
         time.Sleep(100 * time.Millisecond) // Pequeña pausa para que el hardware procese
     }
 
