@@ -5,6 +5,8 @@ import (
     "flag"
     "fmt"
     "os"
+    "os/signal"
+    "golang.org/x/sys/unix"
     "time"
     "github.com/goburrow/modbus"
     "encoding/binary"
@@ -15,13 +17,16 @@ import (
 )
 
 const (
-    version = "0.30" 
+    version = "0.33" 
     
     //0.23 Cambia punto de toma de timestap despues de recibir datos
     //0.26 Nueva funcion para calculo simultaneo PotenciaMediaImportada y PotenciaMediaExportada teniendo en cuenta si potencia positiva o negativa 
     //0.27 Eliminacion de la vieja estructura de datos para tiempo Unix 32bits
     //0.28 Inclusión de parametro -m numero de muestras-segundo para potencia media (default 900) y cambio de -w por -i (intervalo de muestreo, default 2).
     //0.30 Solución al error de "energía atrapada" manteniendo el sistema incremental de área mediante timeDiff real.
+    //0.31 Elimina el flag -t. El modo temporizado es implícito si se usa -i. Aclara el help de -m.
+    //0.32 Gestión de cierre limpio de puerto serie y reintento robusto tras errores de recepción.
+    //0.33 Implementación de flush directo de puerto serie (TCFLSH) para evitar bloqueos del bus.
 
     date = "14-01-2025"
     author = "Junav"
@@ -157,11 +162,10 @@ func calculateCRC32(data *Data) uint32 {
 func main() {
     // Definir los parámetros de línea de comando -d, -w, -t, -v, -s, -json y -help
     device := flag.String("d", "/dev/ttyUSB0", "serial device")
-    waitInterval := flag.Int("i", 2, "Intervalo de consulta a medidor en segundos")
-    loop := flag.Bool("t", false, "Intervalo de lectura temporizada en segundos")
+    waitInterval := flag.Int("i", 0, "Intervalo de consulta a medidor en segundos (0 para una sola lectura)")
     baudRate := flag.Int("v", 2400, "Velocidad en baudios para comunicación serie con medidor")
     slaveId := flag.Int("s", 1, "Dirección del dispositivo esclavo")
-    nmuestras := flag.Int("m", 900, "Número de muestras para potencias medias")
+    nmuestras := flag.Int("m", 900, "Número de segundos de la ventana para las potencias medias (900 por defecto)")
     jsonOutput := flag.Bool("json", false, "Salida standar output en formato JSON")
     help := flag.Bool("h", false, "Muestra información de ayuda")
     flag.Parse()
@@ -206,24 +210,50 @@ func main() {
     var handler *modbus.RTUClientHandler
     var client modbus.Client
 
+    // flushSerialPort: Vacía los buffers de entrada/salida del puerto serie usando TCFLSH
+    flushSerialPort := func(dev string) {
+        // Abrimos el puerto directamente para obtener el File Descriptor
+        f, err := os.OpenFile(dev, syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0666)
+        if err != nil {
+            return
+        }
+        defer f.Close()
+
+        // Llamada ioctl para vaciar buffers de entrada y salida
+        syscall.Syscall(unix.SYS_IOCTL, f.Fd(), unix.TCFLSH, unix.TCIOFLUSH)
+        time.Sleep(100 * time.Millisecond) // Pequeña pausa para que el hardware procese
+    }
+
+    // Manejador para salida limpia (liberar puerto serie)
+    c := make(chan os.Signal, 1)
+    signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+    go func() {
+        <-c
+        if ficheroAbierto && handler != nil {
+            handler.Close()
+        }
+        os.Exit(0)
+    }()
+
     // Función para realizar la lectura y mostrar los resultados
     readAndPrint := func() {
 
         if !ficheroAbierto {
-            // Configurar el handler Modbus RTU sobre el dispositivo especificado
+            flushSerialPort(*device)
+
+            time.Sleep(200 * time.Millisecond) // Pequeña pausa para estabilizar bus
             handler = modbus.NewRTUClientHandler(*device)
             handler.BaudRate = *baudRate
             handler.Parity = "N"
             handler.DataBits = 8
             handler.StopBits = 1
             handler.SlaveId = byte(*slaveId)
-            handler.Timeout = 1 * time.Second // Reducir el tiempo de espera
+            handler.Timeout = 1 * time.Second
 
             // Conectar al dispositivo Modbus
             err := handler.Connect()
             if err != nil {
                 fmt.Fprintln(os.Stderr, "Error al conectar:", err)
-                time.Sleep(2 * time.Second) // Esperar 2 segundos antes de reintentar
                 return
             }
 
@@ -307,9 +337,12 @@ func main() {
             fmt.Fprintf(os.Stdout, "Ventana Potencias medias: %d s\n", data.Ventana)
         }
     }
-    ticker := time.NewTicker(time.Duration(*waitInterval) * time.Second)
+
     readAndPrint()
-    if *loop {
+
+    if *waitInterval > 0 { // Si -i es > 0, el modo temporizado es implícito
+        ticker := time.NewTicker(time.Duration(*waitInterval) * time.Second)
+        defer ticker.Stop() // Asegura que el ticker se detenga al finalizar main
         for range ticker.C {  // Do periodic work
             readAndPrint()
         }
